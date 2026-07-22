@@ -1,195 +1,313 @@
 """
-384-Well Plate Designer
-------------------------
-A Streamlit app for visually designing a volume-distribution pattern across a
-standard 384-well plate (16 rows A-P x 24 columns 1-24) and exporting the
-result as a long-format CSV that can be consumed directly by an Opentrons
-Flex protocol via a CSV runtime parameter (add_csv_file / parse_as_csv()).
+384-Well Plate Designer (streamlined)
+--------------------------------------
+Click a well to toggle it, or click-and-drag across wells to paint a
+pattern quickly - like a tiny pixel editor shaped like a 384-well plate.
+Every painted well gets the same standard volume (25 uL by default).
+Export the pattern as a CSV for an Opentrons Flex protocol.
 
-Run locally with:
+Run with:
     streamlit run plate_designer_app.py
 """
 
 from io import StringIO
 
-import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
 # --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
-ROWS = list("ABCDEFGHIJKLMNOP")          # 16 rows
-COLS = list(range(1, 25))                # 24 columns
-COL_LABELS = [str(c) for c in COLS]      # dataframe column names as strings
+ROW_LABELS = list("ABCDEFGHIJKLMNOP")  # 16 rows
+N_ROWS = len(ROW_LABELS)
+N_COLS = 24
+DEFAULT_VOLUME_UL = 25.0
+GRID_KEY = "plate_grid"
 
-st.set_page_config(page_title="384-Well Plate Designer", layout="wide")
-
-# --------------------------------------------------------------------------
-# Session state
-# --------------------------------------------------------------------------
-if "plate" not in st.session_state:
-    st.session_state.plate = pd.DataFrame(0.0, index=ROWS, columns=COL_LABELS)
-
-if "editor_version" not in st.session_state:
-    # Bumped whenever we programmatically change the plate, so the
-    # st.data_editor widget below is forced to re-read the new values
-    # instead of clinging to its own cached widget state.
-    st.session_state.editor_version = 0
+st.set_page_config(page_title="384-Well Plate Designer", layout="centered")
 
 
-def bump_editor():
-    st.session_state.editor_version += 1
+def empty_grid():
+    return [[0] * N_COLS for _ in range(N_ROWS)]
 
 
 # --------------------------------------------------------------------------
-# Sidebar: quick-fill tools
+# Custom component: an interactive, click/drag-paintable plate grid
+# Built with Streamlit Custom Components v2 (st.components.v2.component)
+# --------------------------------------------------------------------------
+_GRID_CSS = """
+.plate-root {
+  display: grid;
+  gap: 3px;
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: var(--st-font, sans-serif);
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+}
+.corner { }
+.col-header, .row-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--st-text-color, #444);
+}
+.well {
+  aspect-ratio: 1 / 1;
+  border-radius: 50%;
+  background: var(--st-secondary-background-color, #eee);
+  border: 1px solid var(--st-border-color, rgba(0,0,0,0.15));
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color 60ms ease, border-color 60ms ease;
+}
+.well:hover {
+  border-color: var(--st-primary-color, #ff4b4b);
+}
+.well.on {
+  background: var(--st-primary-color, #ff4b4b);
+  border-color: var(--st-primary-color, #ff4b4b);
+}
+"""
+
+_GRID_JS = """
+const instances = new WeakMap();
+
+export default function (component) {
+  const { data, parentElement, setStateValue } = component;
+  const rows = data.rows;
+  const cols = data.cols;
+  const rowLabels = data.row_labels;
+
+  let state = instances.get(parentElement);
+
+  if (!state) {
+    const root = document.createElement("div");
+    root.className = "plate-root";
+    root.style.gridTemplateColumns = `28px repeat(${cols}, 1fr)`;
+    root.style.gridTemplateRows = `20px repeat(${rows}, auto)`;
+    parentElement.appendChild(root);
+
+    const corner = document.createElement("div");
+    corner.className = "corner";
+    root.appendChild(corner);
+
+    for (let c = 0; c < cols; c++) {
+      const h = document.createElement("div");
+      h.className = "col-header";
+      h.textContent = String(c + 1);
+      root.appendChild(h);
+    }
+
+    const cellEls = [];
+    for (let r = 0; r < rows; r++) {
+      const rh = document.createElement("div");
+      rh.className = "row-header";
+      rh.textContent = rowLabels[r];
+      root.appendChild(rh);
+
+      const rowArr = [];
+      for (let c = 0; c < cols; c++) {
+        const cell = document.createElement("div");
+        cell.className = "well";
+        root.appendChild(cell);
+        rowArr.push(cell);
+      }
+      cellEls.push(rowArr);
+    }
+
+    state = {
+      grid: data.grid.map((row) => row.slice()),
+      cellEls,
+      rows,
+      cols,
+      painting: false,
+      paintValue: 1,
+    };
+    instances.set(parentElement, state);
+
+    const paintCell = (r, c, value) => {
+      if (state.grid[r][c] === value) return;
+      state.grid[r][c] = value;
+      state.cellEls[r][c].classList.toggle("on", value === 1);
+    };
+
+    const beginPaint = (r, c) => {
+      const newVal = state.grid[r][c] ? 0 : 1;
+      state.painting = true;
+      state.paintValue = newVal;
+      paintCell(r, c, newVal);
+    };
+
+    const continuePaint = (r, c) => {
+      if (state.painting) paintCell(r, c, state.paintValue);
+    };
+
+    const endPaint = () => {
+      if (state.painting) {
+        state.painting = false;
+        setStateValue("grid", state.grid);
+      }
+    };
+
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const el = cellEls[r][c];
+        el.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          beginPaint(r, c);
+        });
+        el.addEventListener("mouseenter", () => continuePaint(r, c));
+        el.addEventListener(
+          "touchstart",
+          (e) => {
+            e.preventDefault();
+            beginPaint(r, c);
+          },
+          { passive: false }
+        );
+      }
+    }
+
+    root.addEventListener(
+      "touchmove",
+      (e) => {
+        if (!state.painting) return;
+        e.preventDefault();
+        const touch = e.touches[0];
+        const target =
+          (parentElement.elementFromPoint &&
+            parentElement.elementFromPoint(touch.clientX, touch.clientY)) ||
+          document.elementFromPoint(touch.clientX, touch.clientY);
+        if (target && target.classList && target.classList.contains("well")) {
+          const r = cellEls.findIndex((row) => row.includes(target));
+          if (r >= 0) {
+            const c = cellEls[r].indexOf(target);
+            continuePaint(r, c);
+          }
+        }
+      },
+      { passive: false }
+    );
+
+    window.addEventListener("mouseup", endPaint);
+    window.addEventListener("touchend", endPaint);
+
+    state.cleanup = () => {
+      window.removeEventListener("mouseup", endPaint);
+      window.removeEventListener("touchend", endPaint);
+    };
+  }
+
+  // True sync: reflect Python-side changes (e.g. "Clear all") whenever
+  // we are not in the middle of an active drag gesture.
+  if (!state.painting) {
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const val = data.grid[r][c];
+        if (state.grid[r][c] !== val) {
+          state.grid[r][c] = val;
+          state.cellEls[r][c].classList.toggle("on", val === 1);
+        }
+      }
+    }
+  }
+
+  return state.cleanup;
+}
+"""
+
+_PLATE_COMPONENT = st.components.v2.component(
+    "plate_384_paint_grid",
+    css=_GRID_CSS,
+    js=_GRID_JS,
+)
+
+
+def plate_paint_grid(*, key, default_grid):
+    """Mount the paintable plate grid and return its current 0/1 matrix."""
+    component_state = st.session_state.get(key, {})
+    current_grid = component_state.get("grid", default_grid)
+
+    result = _PLATE_COMPONENT(
+        key=key,
+        data={
+            "grid": current_grid,
+            "rows": N_ROWS,
+            "cols": N_COLS,
+            "row_labels": ROW_LABELS,
+        },
+        on_grid_change=lambda: None,
+    )
+    # On the very first run (before any click/drag has happened yet), the
+    # component hasn't emitted a state value, so result.grid is None.
+    return result.grid if result.grid is not None else current_grid
+
+
+# --------------------------------------------------------------------------
+# Sidebar - kept minimal on purpose
 # --------------------------------------------------------------------------
 with st.sidebar:
-    st.header("Quick-fill tools")
-    default_vol = st.number_input("Volume to apply (µL)", min_value=0.0, value=25.0, step=1.0)
+    st.header("Plate Designer")
+    if st.button("Clear all wells", width="stretch"):
+        st.session_state.setdefault(GRID_KEY, {})["grid"] = empty_grid()
 
-    st.subheader("Apply to a range")
-    r1, r2 = st.select_slider("Row range", options=ROWS, value=(ROWS[0], ROWS[-1]))
-    c1, c2 = st.select_slider("Column range", options=COLS, value=(COLS[0], COLS[-1]))
-    if st.button("Fill range"):
-        r_start, r_end = sorted((ROWS.index(r1), ROWS.index(r2)))
-        c_start, c_end = sorted((COLS.index(c1), COLS.index(c2)))
-        for r in ROWS[r_start:r_end + 1]:
-            for c in COL_LABELS[c_start:c_end + 1]:
-                st.session_state.plate.loc[r, c] = default_vol
-        bump_editor()
-
-    st.subheader("Patterns")
-    pcol1, pcol2 = st.columns(2)
-    with pcol1:
-        if st.button("Fill all"):
-            st.session_state.plate.loc[:, :] = default_vol
-            bump_editor()
-        if st.button("Checkerboard"):
-            for i, r in enumerate(ROWS):
-                for j, c in enumerate(COL_LABELS):
-                    st.session_state.plate.loc[r, c] = default_vol if (i + j) % 2 == 0 else 0.0
-            bump_editor()
-    with pcol2:
-        if st.button("Clear all"):
-            st.session_state.plate.loc[:, :] = 0.0
-            bump_editor()
-        if st.button("Border only"):
-            st.session_state.plate.loc[:, :] = 0.0
-            for c in COL_LABELS:
-                st.session_state.plate.loc[ROWS[0], c] = default_vol
-                st.session_state.plate.loc[ROWS[-1], c] = default_vol
-            for r in ROWS:
-                st.session_state.plate.loc[r, COL_LABELS[0]] = default_vol
-                st.session_state.plate.loc[r, COL_LABELS[-1]] = default_vol
-            bump_editor()
-
-    if st.button("Left → right gradient"):
-        for j, c in enumerate(COL_LABELS):
-            vol = round(default_vol * (j + 1) / len(COL_LABELS), 2)
-            st.session_state.plate.loc[:, c] = vol
-        bump_editor()
-
-    st.divider()
-    st.subheader("Import a saved design")
-    uploaded = st.file_uploader("Load design CSV (Well, Volume_uL columns)", type="csv")
-    if uploaded is not None:
-        try:
-            df_in = pd.read_csv(uploaded)
-            new_plate = pd.DataFrame(0.0, index=ROWS, columns=COL_LABELS)
-            for _, row in df_in.iterrows():
-                well = str(row["Well"]).strip().upper()
-                r, c = well[0], well[1:]
-                if r in ROWS and c in COL_LABELS:
-                    new_plate.loc[r, c] = float(row["Volume_uL"])
-            st.session_state.plate = new_plate
-            bump_editor()
-            st.success("Design loaded into the grid below.")
-        except Exception as exc:
-            st.error(f"Could not parse that file: {exc}")
+    with st.expander("Load a saved design"):
+        uploaded = st.file_uploader("Design CSV (Well column)", type="csv", label_visibility="collapsed")
+        if uploaded is not None:
+            try:
+                df_in = pd.read_csv(uploaded)
+                new_grid = empty_grid()
+                for well in df_in["Well"].astype(str):
+                    well = well.strip().upper()
+                    r_label, c_label = well[0], well[1:]
+                    if r_label in ROW_LABELS and c_label.isdigit():
+                        r = ROW_LABELS.index(r_label)
+                        c = int(c_label) - 1
+                        if 0 <= c < N_COLS:
+                            new_grid[r][c] = 1
+                st.session_state.setdefault(GRID_KEY, {})["grid"] = new_grid
+                st.success("Design loaded.")
+            except Exception as exc:
+                st.error(f"Could not parse that file: {exc}")
 
 # --------------------------------------------------------------------------
-# Main: editable grid ("draw" the design)
+# Main: draw the design
 # --------------------------------------------------------------------------
 st.title("384-Well Plate Designer")
-st.caption(
-    "Design a volume-distribution pattern for a 384-well plate (16 x 24) and "
-    "export it as a CSV for an Opentrons Flex protocol."
-)
+st.caption("Click a well to toggle it, or click and drag to paint a pattern.")
 
-st.subheader("1. Draw your design")
-st.caption(
-    "Values are µL per well. Type directly, paste a block copied from Excel, "
-    "or drag the fill handle to extend a value — or use the quick-fill tools "
-    "in the sidebar for whole rows, columns, or patterns."
-)
+grid = plate_paint_grid(key=GRID_KEY, default_grid=empty_grid())
 
-edited = st.data_editor(
-    st.session_state.plate,
-    use_container_width=True,
-    height=620,
-    column_config={
-        col: st.column_config.NumberColumn(col, min_value=0.0, step=1.0, format="%.1f")
-        for col in COL_LABELS
-    },
-    key=f"plate_editor_{st.session_state.editor_version}",
-)
-st.session_state.plate = edited
-
-# --------------------------------------------------------------------------
-# Visual preview (heatmap)
-# --------------------------------------------------------------------------
-st.subheader("2. Preview")
-
-z = st.session_state.plate.values
-fig = go.Figure(
-    data=go.Heatmap(
-        z=z,
-        x=COL_LABELS,
-        y=ROWS,
-        colorscale="Blues",
-        hovertemplate="Well %{y}%{x}<br>Volume: %{z:.1f} µL<extra></extra>",
-        colorbar=dict(title="µL"),
-        zmin=0,
-    )
-)
-fig.update_yaxes(autorange="reversed")  # so row A renders at the top
-fig.update_xaxes(side="top", type="category")
-fig.update_layout(height=480, margin=dict(l=10, r=10, t=30, b=10))
-st.plotly_chart(fig, use_container_width=True)
-
-wells_used = int((z > 0).sum())
-total_volume = float(z.sum())
-m1, m2, m3 = st.columns(3)
-m1.metric("Wells with liquid", f"{wells_used} / 384")
-m2.metric("Total volume", f"{total_volume:.1f} µL")
-m3.metric("Max well volume", f"{z.max():.1f} µL")
+wells_used = sum(sum(row) for row in grid)
+st.caption(f"**{wells_used} / {N_ROWS * N_COLS}** wells filled")
 
 # --------------------------------------------------------------------------
 # Export
 # --------------------------------------------------------------------------
-st.subheader("3. Export for Opentrons Flex")
+st.divider()
+st.subheader("Export for Opentrons Flex")
 
-include_empty = st.checkbox("Include empty (0 µL) wells in the export", value=False)
+volume_per_well = st.number_input(
+    "Volume per well (µL)", min_value=0.0, value=DEFAULT_VOLUME_UL, step=1.0
+)
 
-records = []
-for r in ROWS:
-    for c_label, c_num in zip(COL_LABELS, COLS):
-        vol = float(st.session_state.plate.loc[r, c_label])
-        if vol > 0 or include_empty:
-            records.append(
-                {
-                    "Well": f"{r}{c_num}",
-                    "Row": r,
-                    "Column": c_num,
-                    "Volume_uL": round(vol, 2),
-                }
-            )
+records = [
+    {
+        "Well": f"{ROW_LABELS[r]}{c + 1}",
+        "Row": ROW_LABELS[r],
+        "Column": c + 1,
+        "Volume_uL": volume_per_well,
+    }
+    for r in range(N_ROWS)
+    for c in range(N_COLS)
+    if grid[r][c]
+]
 
 export_df = pd.DataFrame(records, columns=["Well", "Row", "Column", "Volume_uL"])
-st.dataframe(export_df, use_container_width=True, height=220)
 
 csv_buffer = StringIO()
 export_df.to_csv(csv_buffer, index=False)
@@ -200,11 +318,8 @@ st.download_button(
     file_name="plate_384_design.csv",
     mime="text/csv",
     type="primary",
+    disabled=wells_used == 0,
 )
 
-st.caption(
-    "This CSV has the columns Well, Row, Column, Volume_uL. Well names "
-    "(e.g. A1, P24) match the naming used by Opentrons 384-well labware "
-    "definitions, so it can be read directly with `parse_as_csv()` inside "
-    "a Flex protocol's `add_csv_file` runtime parameter."
-)
+with st.expander(f"Preview export ({len(export_df)} wells)"):
+    st.dataframe(export_df, width="stretch", height=220)
